@@ -384,14 +384,19 @@ test('expired abandoned reservations restore stock', async () => {
   const released = await releaseExpiredReservations({
     db: admin.firestore(),
     admin,
-    now: Date.parse('2026-12-22T00:00:00.000Z')
+    now: Date.parse('2026-12-22T00:00:00.000Z'),
+    searchPayments: async () => []
   });
 
   assert.deepEqual(released, ['order-expired']);
   assert.equal(admin.db.read('pedidos', 'order-expired').status, 'cancelled');
   assert.equal(admin.db.read('produtos', 'sku-1').estoque, 2);
 
-  setRuntime({ getAdmin: () => admin, now: () => Date.parse('2026-12-22T00:00:00.000Z') });
+  setRuntime({
+    getAdmin: () => admin,
+    now: () => Date.parse('2026-12-22T00:00:00.000Z'),
+    searchPayments: async () => []
+  });
   const response = await releaseExpiredHandler();
   assert.equal(response.statusCode, 200);
 });
@@ -426,4 +431,94 @@ test('a different payment cannot release an already paid order', async () => {
   assert.equal(result.reason, 'payment_mismatch');
   assert.equal(admin.db.read('pedidos', 'order-5').status, 'paid');
   assert.equal(admin.db.read('produtos', 'sku-1').estoque, 0);
+});
+
+test('expiry keeps reservations that already have an in-progress payment', async () => {
+  const admin = createMemoryAdmin({
+    produtos: { 'sku-1': { nome: 'Vestido', preco: 80, estoque: 1 } },
+    pedidos: {
+      'order-pending': {
+        status: 'reserved',
+        items: [{ id: 'sku-1', quantity: 1, unit_price: 80 }],
+        total: 80,
+        reservedUntil: '2020-01-01T00:00:00.000Z'
+      }
+    }
+  });
+
+  const released = await releaseExpiredReservations({
+    db: admin.firestore(),
+    admin,
+    now: Date.parse('2026-12-22T00:00:00.000Z'),
+    searchPayments: async () => [{ id: 'pay-pending', status: 'pending' }]
+  });
+
+  assert.deepEqual(released, []);
+  assert.equal(admin.db.read('pedidos', 'order-pending').status, 'reserved');
+  assert.equal(admin.db.read('pedidos', 'order-pending').paymentId, 'pay-pending');
+  assert.equal(admin.db.read('produtos', 'sku-1').estoque, 1);
+});
+
+test('expiry sweep continues after one reservation fails', async () => {
+  const admin = createMemoryAdmin({
+    produtos: { 'sku-ok': { nome: 'Saia', preco: 50, estoque: 0 } },
+    pedidos: {
+      'order-missing-product': {
+        status: 'reserved',
+        items: [{ id: 'sku-missing', quantity: 1, unit_price: 80 }],
+        total: 80,
+        reservedUntil: '2020-01-01T00:00:00.000Z'
+      },
+      'order-ok': {
+        status: 'reserved',
+        items: [{ id: 'sku-ok', quantity: 1, unit_price: 50 }],
+        total: 50,
+        reservedUntil: '2020-01-01T00:00:00.000Z'
+      }
+    }
+  });
+
+  const released = await releaseExpiredReservations({
+    db: admin.firestore(),
+    admin,
+    now: Date.parse('2026-12-22T00:00:00.000Z'),
+    searchPayments: async () => []
+  });
+
+  assert.equal(released.includes('order-ok'), true);
+  assert.equal(admin.db.read('pedidos', 'order-ok').status, 'cancelled');
+  assert.equal(admin.db.read('produtos', 'sku-ok').estoque, 1);
+});
+
+test('a different approved payment cannot claim a paid_unfulfilled order', async () => {
+  const admin = createMemoryAdmin({
+    produtos: { 'sku-1': { nome: 'Vestido', preco: 80, estoque: 1 } },
+    pedidos: {
+      'order-6': {
+        status: 'paid_unfulfilled',
+        paymentId: 'pay-original',
+        items: [{ id: 'sku-1', quantity: 1, unit_price: 80 }],
+        total: 80,
+        currency_id: 'BRL'
+      }
+    }
+  });
+
+  const result = await applyPaymentUpdate({
+    db: admin.firestore(),
+    admin,
+    payment: {
+      id: 'pay-other',
+      status: 'approved',
+      live_mode: false,
+      currency_id: 'BRL',
+      transaction_amount: 80,
+      external_reference: 'order-6'
+    }
+  });
+
+  assert.equal(result.reason, 'payment_mismatch');
+  assert.equal(admin.db.read('pedidos', 'order-6').status, 'paid_unfulfilled');
+  assert.equal(admin.db.read('pedidos', 'order-6').paymentId, 'pay-original');
+  assert.equal(admin.db.read('produtos', 'sku-1').estoque, 1);
 });

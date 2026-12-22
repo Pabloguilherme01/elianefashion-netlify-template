@@ -2,7 +2,9 @@ const PAID_STATUSES = new Set(['approved']);
 const RELEASE_STATUSES = new Set(['cancelled', 'rejected', 'refunded', 'charged_back']);
 const HOLD_STATUSES = new Set(['pending', 'in_process', 'in_mediation', 'authorized']);
 const RESERVATION_TTL_MS = 30 * 60 * 1000;
+const RESERVATION_RELEASE_GRACE_MS = 15 * 60 * 1000;
 const RECAPTURE_STATUSES = new Set(['cancelled', 'refunded', 'charged_back', 'paid_unfulfilled']);
+const ACTIVE_PAYMENT_STATUSES = new Set(['pending', 'in_process', 'in_mediation', 'authorized', 'approved']);
 
 function parseItems(event) {
   let body;
@@ -81,7 +83,11 @@ function paymentOwnsOrder(order, payment) {
 function isExpiredReservation(order, now = Date.now()) {
   if (!order || order.status !== 'reserved' || order.paymentId) return false;
   const deadline = Date.parse(order.reservedUntil || '');
-  return Number.isFinite(deadline) && deadline <= now;
+  return Number.isFinite(deadline) && deadline + RESERVATION_RELEASE_GRACE_MS <= now;
+}
+
+function hasActivePayment(payments) {
+  return (payments || []).some((payment) => ACTIVE_PAYMENT_STATUSES.has(payment?.status));
 }
 
 async function reserveOrder({ db, admin, orderId, requested, now = Date.now() }) {
@@ -137,34 +143,70 @@ async function reserveOrder({ db, admin, orderId, requested, now = Date.now() })
 async function restockItems(transaction, db, admin, items) {
   for (const item of items || []) {
     const ref = db.collection('produtos').doc(item.id);
+    const snapshot = await transaction.get(ref);
+    if (!snapshot.exists) continue;
     transaction.update(ref, { estoque: admin.firestore.FieldValue.increment(item.quantity) });
   }
 }
 
-async function releaseReservation({ db, admin, orderId, reason }) {
+async function releaseReservation({ db, admin, orderId, reason, requireExpired = false, now = Date.now() }) {
   const orderRef = db.collection('pedidos').doc(orderId);
+  let released = false;
   await db.runTransaction(async (transaction) => {
+    released = false;
     const snapshot = await transaction.get(orderRef);
     if (!snapshot.exists) return;
     const order = snapshot.data() || {};
     if (order.status !== 'reserved') return;
+    if (requireExpired && !isExpiredReservation(order, now)) return;
     await restockItems(transaction, db, admin, order.items);
     transaction.update(orderRef, {
       status: 'cancelled',
       cancelReason: reason || 'reservation_released',
       updatedAt: new Date().toISOString()
     });
+    released = true;
   });
+  return released;
 }
 
-async function releaseExpiredReservations({ db, admin, now = Date.now() }) {
+async function bindActivePayment({ db, orderId, payments }) {
+  const active = (payments || []).find((payment) => ACTIVE_PAYMENT_STATUSES.has(payment?.status) && payment?.id != null);
+  if (!active) return false;
+  await db.collection('pedidos').doc(orderId).update({
+    paymentId: String(active.id),
+    lastPaymentStatus: active.status,
+    updatedAt: new Date().toISOString()
+  });
+  return true;
+}
+
+async function releaseExpiredReservations({ db, admin, now = Date.now(), searchPayments }) {
   const snapshot = await db.collection('pedidos').where('status', '==', 'reserved').get();
   const released = [];
   for (const doc of snapshot.docs || []) {
-    const order = doc.data() || {};
-    if (!isExpiredReservation(order, now)) continue;
-    await releaseReservation({ db, admin, orderId: doc.id, reason: 'reservation_expired' });
-    released.push(doc.id);
+    try {
+      const order = doc.data() || {};
+      if (!isExpiredReservation(order, now)) continue;
+      if (typeof searchPayments === 'function') {
+        const payments = await searchPayments(doc.id);
+        if (hasActivePayment(payments)) {
+          await bindActivePayment({ db, orderId: doc.id, payments });
+          continue;
+        }
+      }
+      const didRelease = await releaseReservation({
+        db,
+        admin,
+        orderId: doc.id,
+        reason: 'reservation_expired',
+        requireExpired: true,
+        now
+      });
+      if (didRelease) released.push(doc.id);
+    } catch {
+      // Keep sweeping remaining reservations if one order cannot be released.
+    }
   }
   return released;
 }
@@ -282,6 +324,18 @@ async function applyPaymentUpdate({ db, admin, payment }) {
     }
 
     if (decision.action === 'capture') {
+      if (order.paymentId && !paymentOwnsOrder(order, payment)) {
+        transaction.set(processedRef, {
+          paymentId: String(payment.id),
+          orderId,
+          status: payment.status,
+          orderStatus: order.status,
+          ignored: 'payment_mismatch',
+          updatedAt: new Date().toISOString()
+        });
+        return { ok: true, ignored: true, reason: 'payment_mismatch', orderId, status: order.status };
+      }
+
       if (order.status === 'paid') {
         transaction.set(processedRef, {
           paymentId: String(payment.id),
@@ -368,6 +422,7 @@ async function applyPaymentUpdate({ db, admin, payment }) {
 
 module.exports = {
   RESERVATION_TTL_MS,
+  RESERVATION_RELEASE_GRACE_MS,
   parseItems,
   orderTotal,
   amountsMatch,

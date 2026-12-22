@@ -13,6 +13,12 @@ const defaultRuntime = {
     const payment = new Payment(client);
     return payment.get({ id });
   },
+  async searchPayments(externalReference) {
+    const client = new MercadoPagoConfig({ accessToken: process.env.MP_ACCESS_TOKEN });
+    const payment = new Payment(client);
+    const result = await payment.search({ options: { external_reference: externalReference } });
+    return result.results || [];
+  },
   now: () => Date.now(),
   randomId: () => require('crypto').randomUUID()
 };

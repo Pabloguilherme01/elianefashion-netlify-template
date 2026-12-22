@@ -9,7 +9,8 @@ exports.handler = async () => {
     const released = await releaseExpiredReservations({
       db: admin.firestore(),
       admin,
-      now: runtime.now()
+      now: runtime.now(),
+      searchPayments: runtime.searchPayments
     });
     return { statusCode: 200, body: JSON.stringify({ released }) };
   } catch {

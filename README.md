@@ -52,7 +52,7 @@ Ainda falta, para qualquer reuso futuro: homologação ponta a ponta no sandbox 
 ## Fluxo de pagamento e estoque
 
 - `functions/create-payment.js` lê nome, preço e estoque no Firestore, agrega itens repetidos e **reserva** o estoque em transação antes de criar a preferência.
-- A reserva e a preferência expiram em 30 minutos. `functions/release-expired-reservations.js` devolve o estoque de checkouts abandonados.
+- A reserva e a preferência expiram em 30 minutos, com 15 minutos extras para webhook atrasado. Antes de liberar, o sistema consulta pagamentos pelo `external_reference` e mantém o estoque se houver pagamento em andamento. `functions/release-expired-reservations.js` devolve o estoque de checkouts abandonados.
 - `functions/payment-webhook.js` valida `x-signature` com o SDK oficial, consulta o pagamento no provedor e aplica o resultado de forma idempotente.
 - Pagamento `approved` confirma o pedido já reservado.
 - Pagamento `cancelled`, `rejected`, `refunded` ou `charged_back` devolve o estoque uma única vez, e somente quando o identificador do pagamento coincide com o pedido.

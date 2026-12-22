@@ -34,7 +34,16 @@ function createHandler() {
       const db = admin.firestore();
       const orderId = runtime.randomId();
 
-      await releaseExpiredReservations({ db, admin, now: runtime.now() });
+      try {
+        await releaseExpiredReservations({
+          db,
+          admin,
+          now: runtime.now(),
+          searchPayments: runtime.searchPayments
+        });
+      } catch {
+        // Checkout continues even if the expiry sweep cannot finish.
+      }
       const reserved = await reserveOrder({ db, admin, orderId, requested, now: runtime.now() });
 
       try {
