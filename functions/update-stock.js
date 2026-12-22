@@ -1,5 +1,8 @@
 const { getAdmin, requireAdmin } = require('./_firebase');
 
+// Manual inventory adjustments stay on this admin-only path.
+// Sale reservation and restock after cancel/refund happen only in the signed payment webhook.
+
 exports.handler = async (event) => {
   if (event.httpMethod !== 'POST') {
     return { statusCode: 405, headers: { Allow: 'POST' }, body: JSON.stringify({ error: 'Método não permitido' }) };

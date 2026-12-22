@@ -15,6 +15,9 @@ test('template layout uses deployable filenames', () => {
     'functions/create-payment.js',
     'functions/instagram-feed.js',
     'functions/update-stock.js',
+    'functions/payment-webhook.js',
+    'functions/_legacy-guard.js',
+    'functions/_payments.js',
   ]) {
     assert.equal(existsSync(join(root, path)), true, path);
   }
@@ -24,7 +27,17 @@ test('template layout uses deployable filenames', () => {
 });
 
 test('serverless functions are syntactically valid CommonJS', () => {
-  for (const file of ['_firebase.js', 'admin-auth.js', 'create-payment.js', 'instagram-feed.js', 'update-stock.js']) {
+  for (const file of [
+    '_firebase.js',
+    '_legacy-guard.js',
+    '_payments.js',
+    '_runtime.js',
+    'admin-auth.js',
+    'create-payment.js',
+    'instagram-feed.js',
+    'payment-webhook.js',
+    'update-stock.js',
+  ]) {
     const source = readFileSync(join(root, 'functions', file), 'utf8');
     assert.doesNotThrow(() => new Function('require', 'exports', 'module', source), file);
   }
@@ -37,4 +50,11 @@ test('payment function uses current Mercado Pago client API', () => {
   assert.match(source, /new Preference\(client\)/);
   assert.doesNotMatch(source, /mercadopago\.configure/);
   assert.doesNotMatch(source, /response\.body\.id/);
+});
+
+test('payment webhook validates the official Mercado Pago signature helper', () => {
+  const source = readFileSync(join(root, 'functions', 'payment-webhook.js'), 'utf8');
+  assert.match(source, /WebhookSignatureValidator/);
+  assert.match(source, /MP_WEBHOOK_SECRET/);
+  assert.match(source, /toleranceSeconds:\s*300/);
 });
