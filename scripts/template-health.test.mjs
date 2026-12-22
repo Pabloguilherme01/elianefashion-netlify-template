@@ -16,6 +16,7 @@ test('template layout uses deployable filenames', () => {
     'functions/instagram-feed.js',
     'functions/update-stock.js',
     'functions/payment-webhook.js',
+    'functions/release-expired-reservations.js',
     'functions/_legacy-guard.js',
     'functions/_payments.js',
   ]) {
@@ -36,6 +37,7 @@ test('serverless functions are syntactically valid CommonJS', () => {
     'create-payment.js',
     'instagram-feed.js',
     'payment-webhook.js',
+    'release-expired-reservations.js',
     'update-stock.js',
   ]) {
     const source = readFileSync(join(root, 'functions', file), 'utf8');

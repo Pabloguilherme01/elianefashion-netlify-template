@@ -6,6 +6,7 @@ const {
   notificationUrl,
   reserveOrder,
   releaseReservation,
+  releaseExpiredReservations,
   attachPreference
 } = require('./_payments');
 
@@ -33,7 +34,8 @@ function createHandler() {
       const db = admin.firestore();
       const orderId = runtime.randomId();
 
-      const reserved = await reserveOrder({ db, admin, orderId, requested });
+      await releaseExpiredReservations({ db, admin, now: runtime.now() });
+      const reserved = await reserveOrder({ db, admin, orderId, requested, now: runtime.now() });
 
       try {
         const response = await createPreference({
@@ -42,6 +44,8 @@ function createHandler() {
           })),
           external_reference: orderId,
           notification_url: notificationUrl(),
+          expires: true,
+          expiration_date_to: reserved.reservedUntil,
           back_urls: {
             success: `${process.env.URL_BASE}/?success=true`,
             failure: `${process.env.URL_BASE}/?failure=true`

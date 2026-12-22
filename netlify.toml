@@ -2,6 +2,9 @@
   publish = "."
   functions = "functions"
 
+[functions."release-expired-reservations"]
+  schedule = "*/15 * * * *"
+
 [[redirects]]
   from = "/*"
   to = "/index.html"

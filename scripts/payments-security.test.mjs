@@ -9,6 +9,8 @@ const { setRuntime, resetRuntime } = require('../functions/_runtime.js');
 const { createHandler: createPaymentHandler } = require('../functions/create-payment.js');
 const { createHandler: createWebhookHandler } = require('../functions/payment-webhook.js');
 const { assertSandboxPaymentsEnabled } = require('../functions/_legacy-guard.js');
+const { reserveOrder, applyPaymentUpdate, releaseExpiredReservations } = require('../functions/_payments.js');
+const { handler: releaseExpiredHandler } = require('../functions/release-expired-reservations.js');
 
 const SECRET = 'sandbox-webhook-secret';
 
@@ -117,6 +119,8 @@ test('create-payment reserves stock transactionally from Firestore prices', asyn
   assert.equal(preferenceBody.items[0].unit_price, 80);
   assert.equal(preferenceBody.external_reference, 'order-1');
   assert.match(preferenceBody.notification_url, /payment-webhook$/);
+  assert.equal(preferenceBody.expires, true);
+  assert.equal(typeof preferenceBody.expiration_date_to, 'string');
 });
 
 test('create-payment releases reservation when preference creation fails', async () => {
@@ -221,6 +225,7 @@ test('cancelled and refunded webhooks restore reserved or paid stock once', asyn
     pedidos: {
       'order-1': {
         status: 'paid',
+        paymentId: 'pay-9',
         items: [{ id: 'sku-1', quantity: 2, unit_price: 80 }],
         total: 160,
         currency_id: 'BRL'
@@ -308,4 +313,117 @@ test('webhook ignores live-mode payments without changing stock', async () => {
   assert.equal(JSON.parse(response.body).reason, 'reject_live');
   assert.equal(admin.db.read('pedidos', 'order-3').status, 'reserved');
   assert.equal(admin.db.read('produtos', 'sku-1').estoque, 1);
+});
+
+test('transaction retries do not duplicate reserved items', async () => {
+  const admin = createMemoryAdmin({
+    produtos: { 'sku-1': { nome: 'Vestido', preco: 80, estoque: 3 } }
+  }, { retryTransactions: true });
+
+  const reserved = await reserveOrder({
+    db: admin.firestore(),
+    admin,
+    orderId: 'order-retry',
+    requested: [{ id: 'sku-1', quantity: 2 }]
+  });
+
+  assert.equal(reserved.items.length, 1);
+  assert.equal(reserved.total, 160);
+  assert.equal(admin.db.read('pedidos', 'order-retry').items.length, 1);
+  assert.equal(admin.db.read('produtos', 'sku-1').estoque, 1);
+});
+
+test('paid_unfulfilled orders stay unfulfilled until stock can be recaptured', async () => {
+  const admin = createMemoryAdmin({
+    produtos: { 'sku-1': { nome: 'Vestido', preco: 80, estoque: 0 } },
+    pedidos: {
+      'order-4': {
+        status: 'cancelled',
+        items: [{ id: 'sku-1', quantity: 1, unit_price: 80 }],
+        total: 80,
+        currency_id: 'BRL'
+      }
+    }
+  });
+  const payment = {
+    id: 'pay-4',
+    status: 'approved',
+    live_mode: false,
+    currency_id: 'BRL',
+    transaction_amount: 80,
+    external_reference: 'order-4'
+  };
+
+  const first = await applyPaymentUpdate({ db: admin.firestore(), admin, payment });
+  const second = await applyPaymentUpdate({ db: admin.firestore(), admin, payment });
+
+  assert.equal(first.status, 'paid_unfulfilled');
+  assert.equal(second.status, 'paid_unfulfilled');
+  assert.equal(admin.db.read('pedidos', 'order-4').status, 'paid_unfulfilled');
+  assert.equal(admin.db.read('produtos', 'sku-1').estoque, 0);
+
+  await admin.db.collection('produtos').doc('sku-1').update({ estoque: 1 });
+  const third = await applyPaymentUpdate({ db: admin.firestore(), admin, payment });
+  assert.equal(third.status, 'paid');
+  assert.equal(admin.db.read('produtos', 'sku-1').estoque, 0);
+});
+
+test('expired abandoned reservations restore stock', async () => {
+  const admin = createMemoryAdmin({
+    produtos: { 'sku-1': { nome: 'Vestido', preco: 80, estoque: 1 } },
+    pedidos: {
+      'order-expired': {
+        status: 'reserved',
+        items: [{ id: 'sku-1', quantity: 1, unit_price: 80 }],
+        total: 80,
+        reservedUntil: '2020-01-01T00:00:00.000Z'
+      }
+    }
+  });
+
+  const released = await releaseExpiredReservations({
+    db: admin.firestore(),
+    admin,
+    now: Date.parse('2026-12-22T00:00:00.000Z')
+  });
+
+  assert.deepEqual(released, ['order-expired']);
+  assert.equal(admin.db.read('pedidos', 'order-expired').status, 'cancelled');
+  assert.equal(admin.db.read('produtos', 'sku-1').estoque, 2);
+
+  setRuntime({ getAdmin: () => admin, now: () => Date.parse('2026-12-22T00:00:00.000Z') });
+  const response = await releaseExpiredHandler();
+  assert.equal(response.statusCode, 200);
+});
+
+test('a different payment cannot release an already paid order', async () => {
+  const admin = createMemoryAdmin({
+    produtos: { 'sku-1': { nome: 'Vestido', preco: 80, estoque: 0 } },
+    pedidos: {
+      'order-5': {
+        status: 'paid',
+        paymentId: 'pay-approved',
+        items: [{ id: 'sku-1', quantity: 1, unit_price: 80 }],
+        total: 80,
+        currency_id: 'BRL'
+      }
+    }
+  });
+
+  const result = await applyPaymentUpdate({
+    db: admin.firestore(),
+    admin,
+    payment: {
+      id: 'pay-failed',
+      status: 'cancelled',
+      live_mode: false,
+      currency_id: 'BRL',
+      transaction_amount: 80,
+      external_reference: 'order-5'
+    }
+  });
+
+  assert.equal(result.reason, 'payment_mismatch');
+  assert.equal(admin.db.read('pedidos', 'order-5').status, 'paid');
+  assert.equal(admin.db.read('produtos', 'sku-1').estoque, 0);
 });

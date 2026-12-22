@@ -2,8 +2,9 @@ function clone(value) {
   return value == null ? value : JSON.parse(JSON.stringify(value));
 }
 
-function createMemoryAdmin(seed = {}) {
+function createMemoryAdmin(seed = {}, options = {}) {
   const docs = new Map();
+  const retryTransactions = Boolean(options.retryTransactions);
 
   for (const [collection, records] of Object.entries(seed)) {
     for (const [id, data] of Object.entries(records)) {
@@ -58,26 +59,60 @@ function createMemoryAdmin(seed = {}) {
 
   const db = {
     collection(name) {
-      return {
+      const filters = [];
+      const api = {
         doc(id) {
           return docRef(name, id);
+        },
+        where(field, op, value) {
+          filters.push({ field, op, value });
+          return api;
+        },
+        async get() {
+          const matched = [];
+          for (const [docKey, data] of docs.entries()) {
+            if (!docKey.startsWith(`${name}/`)) continue;
+            const id = docKey.slice(name.length + 1);
+            const ok = filters.every(({ field, op, value }) => {
+              if (op === '==') return data[field] === value;
+              if (op === '<=') return data[field] <= value;
+              return false;
+            });
+            if (!ok) continue;
+            matched.push({
+              id,
+              exists: true,
+              data: () => clone(data),
+              ref: docRef(name, id)
+            });
+          }
+          return { docs: matched, empty: matched.length === 0 };
         }
       };
+      return api;
     },
     async runTransaction(fn) {
-      const writes = [];
-      const transaction = {
-        async get(ref) {
-          return snapshotFor(ref.collection, ref.id);
-        },
-        set(ref, data, options) {
-          writes.push({ type: 'set', ref, data, options });
-        },
-        update(ref, data) {
-          writes.push({ type: 'update', ref, data });
-        }
+      const execute = async () => {
+        const writes = [];
+        const transaction = {
+          async get(ref) {
+            return snapshotFor(ref.collection, ref.id);
+          },
+          set(ref, data, options) {
+            writes.push({ type: 'set', ref, data, options });
+          },
+          update(ref, data) {
+            writes.push({ type: 'update', ref, data });
+          }
+        };
+        const result = await fn(transaction);
+        return { result, writes };
       };
-      const result = await fn(transaction);
+
+      if (retryTransactions) {
+        await execute();
+      }
+      const { result, writes } = await execute();
       for (const write of writes) {
         if (write.type === 'set') {
           applyWrite(write.ref.collection, write.ref.id, write.data, { merge: Boolean(write.options?.merge) });

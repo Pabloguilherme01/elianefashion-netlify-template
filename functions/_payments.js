@@ -1,6 +1,8 @@
 const PAID_STATUSES = new Set(['approved']);
 const RELEASE_STATUSES = new Set(['cancelled', 'rejected', 'refunded', 'charged_back']);
 const HOLD_STATUSES = new Set(['pending', 'in_process', 'in_mediation', 'authorized']);
+const RESERVATION_TTL_MS = 30 * 60 * 1000;
+const RECAPTURE_STATUSES = new Set(['cancelled', 'refunded', 'charged_back', 'paid_unfulfilled']);
 
 function parseItems(event) {
   let body;
@@ -67,11 +69,28 @@ function notificationUrl() {
   return `${String(process.env.URL_BASE).replace(/\/$/, '')}/.netlify/functions/payment-webhook`;
 }
 
-async function reserveOrder({ db, admin, orderId, requested }) {
+function reservationDeadline(now = Date.now()) {
+  return new Date(now + RESERVATION_TTL_MS).toISOString();
+}
+
+function paymentOwnsOrder(order, payment) {
+  if (!order.paymentId) return true;
+  return String(order.paymentId) === String(payment.id);
+}
+
+function isExpiredReservation(order, now = Date.now()) {
+  if (!order || order.status !== 'reserved' || order.paymentId) return false;
+  const deadline = Date.parse(order.reservedUntil || '');
+  return Number.isFinite(deadline) && deadline <= now;
+}
+
+async function reserveOrder({ db, admin, orderId, requested, now = Date.now() }) {
   const orderRef = db.collection('pedidos').doc(orderId);
-  const reservedItems = [];
+  let reservedItems = [];
+  const reservedUntil = reservationDeadline(now);
 
   await db.runTransaction(async (transaction) => {
+    reservedItems = [];
     const snapshots = [];
     for (const item of requested) {
       const ref = db.collection('produtos').doc(item.id);
@@ -106,12 +125,20 @@ async function reserveOrder({ db, admin, orderId, requested }) {
       currency_id: 'BRL',
       preferenceId: null,
       paymentId: null,
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString()
+      reservedUntil,
+      createdAt: new Date(now).toISOString(),
+      updatedAt: new Date(now).toISOString()
     });
   });
 
-  return { orderId, items: reservedItems, total: orderTotal(reservedItems) };
+  return { orderId, items: reservedItems, total: orderTotal(reservedItems), reservedUntil };
+}
+
+async function restockItems(transaction, db, admin, items) {
+  for (const item of items || []) {
+    const ref = db.collection('produtos').doc(item.id);
+    transaction.update(ref, { estoque: admin.firestore.FieldValue.increment(item.quantity) });
+  }
 }
 
 async function releaseReservation({ db, admin, orderId, reason }) {
@@ -121,16 +148,25 @@ async function releaseReservation({ db, admin, orderId, reason }) {
     if (!snapshot.exists) return;
     const order = snapshot.data() || {};
     if (order.status !== 'reserved') return;
-    for (const item of order.items || []) {
-      const ref = db.collection('produtos').doc(item.id);
-      transaction.update(ref, { estoque: admin.firestore.FieldValue.increment(item.quantity) });
-    }
+    await restockItems(transaction, db, admin, order.items);
     transaction.update(orderRef, {
       status: 'cancelled',
       cancelReason: reason || 'reservation_released',
       updatedAt: new Date().toISOString()
     });
   });
+}
+
+async function releaseExpiredReservations({ db, admin, now = Date.now() }) {
+  const snapshot = await db.collection('pedidos').where('status', '==', 'reserved').get();
+  const released = [];
+  for (const doc of snapshot.docs || []) {
+    const order = doc.data() || {};
+    if (!isExpiredReservation(order, now)) continue;
+    await releaseReservation({ db, admin, orderId: doc.id, reason: 'reservation_expired' });
+    released.push(doc.id);
+  }
+  return released;
 }
 
 async function attachPreference({ db, orderId, preferenceId }) {
@@ -167,6 +203,22 @@ function classifyPayment(payment, order) {
   return { action: 'hold', status: order.status };
 }
 
+async function tryRecaptureStock(transaction, db, admin, order) {
+  for (const item of order.items || []) {
+    const ref = db.collection('produtos').doc(item.id);
+    const productSnap = await transaction.get(ref);
+    const stock = Number(productSnap.data()?.estoque);
+    if (!productSnap.exists || !Number.isFinite(stock) || stock < item.quantity) {
+      return false;
+    }
+  }
+  for (const item of order.items || []) {
+    const ref = db.collection('produtos').doc(item.id);
+    transaction.update(ref, { estoque: admin.firestore.FieldValue.increment(-item.quantity) });
+  }
+  return true;
+}
+
 async function applyPaymentUpdate({ db, admin, payment }) {
   const orderId = typeof payment.external_reference === 'string' ? payment.external_reference.trim() : '';
   if (!orderId) {
@@ -190,7 +242,8 @@ async function applyPaymentUpdate({ db, admin, payment }) {
     const decision = classifyPayment(payment, order);
     const previous = processedSnap.exists ? processedSnap.data() || {} : null;
 
-    if (previous && previous.status === payment.status && previous.orderStatus === order.status) {
+    const retryUnfulfilledCapture = order.status === 'paid_unfulfilled' && decision.action === 'capture';
+    if (previous && previous.status === payment.status && previous.orderStatus === order.status && !retryUnfulfilledCapture) {
       return { ok: true, duplicate: true, orderId, status: order.status };
     }
 
@@ -207,6 +260,12 @@ async function applyPaymentUpdate({ db, admin, payment }) {
     }
 
     if (decision.action === 'hold') {
+      if (order.status === 'paid' || order.status === 'paid_unfulfilled') {
+        return { ok: true, ignored: true, reason: 'order_already_captured', orderId, status: order.status };
+      }
+      if (order.paymentId && !paymentOwnsOrder(order, payment)) {
+        return { ok: true, ignored: true, reason: 'payment_mismatch', orderId, status: order.status };
+      }
       transaction.update(orderRef, {
         paymentId: String(payment.id),
         lastPaymentStatus: payment.status,
@@ -234,31 +293,23 @@ async function applyPaymentUpdate({ db, admin, payment }) {
         return { ok: true, duplicate: true, orderId, status: 'paid' };
       }
 
-      if (order.status === 'cancelled' || order.status === 'refunded' || order.status === 'charged_back') {
-        for (const item of order.items || []) {
-          const ref = db.collection('produtos').doc(item.id);
-          const productSnap = await transaction.get(ref);
-          const stock = Number(productSnap.data()?.estoque);
-          if (!productSnap.exists || !Number.isFinite(stock) || stock < item.quantity) {
-            transaction.update(orderRef, {
-              status: 'paid_unfulfilled',
-              paymentId: String(payment.id),
-              lastPaymentStatus: payment.status,
-              updatedAt: new Date().toISOString()
-            });
-            transaction.set(processedRef, {
-              paymentId: String(payment.id),
-              orderId,
-              status: payment.status,
-              orderStatus: 'paid_unfulfilled',
-              updatedAt: new Date().toISOString()
-            });
-            return { ok: true, orderId, status: 'paid_unfulfilled' };
-          }
-        }
-        for (const item of order.items || []) {
-          const ref = db.collection('produtos').doc(item.id);
-          transaction.update(ref, { estoque: admin.firestore.FieldValue.increment(-item.quantity) });
+      if (RECAPTURE_STATUSES.has(order.status)) {
+        const recaptured = await tryRecaptureStock(transaction, db, admin, order);
+        if (!recaptured) {
+          transaction.update(orderRef, {
+            status: 'paid_unfulfilled',
+            paymentId: String(payment.id),
+            lastPaymentStatus: payment.status,
+            updatedAt: new Date().toISOString()
+          });
+          transaction.set(processedRef, {
+            paymentId: String(payment.id),
+            orderId,
+            status: payment.status,
+            orderStatus: 'paid_unfulfilled',
+            updatedAt: new Date().toISOString()
+          });
+          return { ok: true, orderId, status: 'paid_unfulfilled' };
         }
       }
 
@@ -279,11 +330,20 @@ async function applyPaymentUpdate({ db, admin, payment }) {
     }
 
     if (decision.action === 'release') {
+      if (!paymentOwnsOrder(order, payment)) {
+        transaction.set(processedRef, {
+          paymentId: String(payment.id),
+          orderId,
+          status: payment.status,
+          orderStatus: order.status,
+          ignored: 'payment_mismatch',
+          updatedAt: new Date().toISOString()
+        });
+        return { ok: true, ignored: true, reason: 'payment_mismatch', orderId, status: order.status };
+      }
+
       if (order.status === 'reserved' || order.status === 'paid') {
-        for (const item of order.items || []) {
-          const ref = db.collection('produtos').doc(item.id);
-          transaction.update(ref, { estoque: admin.firestore.FieldValue.increment(item.quantity) });
-        }
+        await restockItems(transaction, db, admin, order.items);
       }
       const nextStatus = decision.status === 'charged_back' ? 'charged_back' : (decision.status === 'refunded' ? 'refunded' : 'cancelled');
       transaction.update(orderRef, {
@@ -307,14 +367,19 @@ async function applyPaymentUpdate({ db, admin, payment }) {
 }
 
 module.exports = {
+  RESERVATION_TTL_MS,
   parseItems,
   orderTotal,
   amountsMatch,
   headerValue,
   queryValue,
   notificationUrl,
+  reservationDeadline,
+  paymentOwnsOrder,
+  isExpiredReservation,
   reserveOrder,
   releaseReservation,
+  releaseExpiredReservations,
   attachPreference,
   classifyPayment,
   applyPaymentUpdate
