@@ -39,7 +39,8 @@ function createHandler() {
           db,
           admin,
           now: runtime.now(),
-          searchPayments: runtime.searchPayments
+          searchPayments: runtime.searchPayments,
+          getPayment: runtime.getPayment
         });
       } catch {
         // Checkout continues even if the expiry sweep cannot finish.

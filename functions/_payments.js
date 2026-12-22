@@ -80,10 +80,14 @@ function paymentOwnsOrder(order, payment) {
   return String(order.paymentId) === String(payment.id);
 }
 
-function isExpiredReservation(order, now = Date.now()) {
-  if (!order || order.status !== 'reserved' || order.paymentId) return false;
+function isPastReservationWindow(order, now = Date.now()) {
+  if (!order || order.status !== 'reserved') return false;
   const deadline = Date.parse(order.reservedUntil || '');
   return Number.isFinite(deadline) && deadline + RESERVATION_RELEASE_GRACE_MS <= now;
+}
+
+function isExpiredReservation(order, now = Date.now()) {
+  return isPastReservationWindow(order, now) && !order.paymentId;
 }
 
 function hasActivePayment(payments) {
@@ -140,16 +144,28 @@ async function reserveOrder({ db, admin, orderId, requested, now = Date.now() })
   return { orderId, items: reservedItems, total: orderTotal(reservedItems), reservedUntil };
 }
 
-async function restockItems(transaction, db, admin, items) {
+async function readProductSnapshots(transaction, db, items) {
+  const snapshots = [];
   for (const item of items || []) {
     const ref = db.collection('produtos').doc(item.id);
-    const snapshot = await transaction.get(ref);
+    snapshots.push({ item, ref, snapshot: await transaction.get(ref) });
+  }
+  return snapshots;
+}
+
+function restockSnapshots(transaction, admin, snapshots) {
+  for (const { item, ref, snapshot } of snapshots) {
     if (!snapshot.exists) continue;
     transaction.update(ref, { estoque: admin.firestore.FieldValue.increment(item.quantity) });
   }
 }
 
-async function releaseReservation({ db, admin, orderId, reason, requireExpired = false, now = Date.now() }) {
+async function restockItems(transaction, db, admin, items) {
+  const snapshots = await readProductSnapshots(transaction, db, items);
+  restockSnapshots(transaction, admin, snapshots);
+}
+
+async function releaseReservation({ db, admin, orderId, reason, requireExpired = false, allowBound = false, now = Date.now() }) {
   const orderRef = db.collection('pedidos').doc(orderId);
   let released = false;
   await db.runTransaction(async (transaction) => {
@@ -158,8 +174,10 @@ async function releaseReservation({ db, admin, orderId, reason, requireExpired =
     if (!snapshot.exists) return;
     const order = snapshot.data() || {};
     if (order.status !== 'reserved') return;
-    if (requireExpired && !isExpiredReservation(order, now)) return;
-    await restockItems(transaction, db, admin, order.items);
+    if (requireExpired && !isPastReservationWindow(order, now)) return;
+    if (requireExpired && order.paymentId && !allowBound) return;
+    const products = await readProductSnapshots(transaction, db, order.items);
+    restockSnapshots(transaction, admin, products);
     transaction.update(orderRef, {
       status: 'cancelled',
       cancelReason: reason || 'reservation_released',
@@ -171,36 +189,72 @@ async function releaseReservation({ db, admin, orderId, reason, requireExpired =
 }
 
 async function bindActivePayment({ db, orderId, payments }) {
-  const active = (payments || []).find((payment) => ACTIVE_PAYMENT_STATUSES.has(payment?.status) && payment?.id != null);
+  const active = [...(payments || [])]
+    .filter((payment) => ACTIVE_PAYMENT_STATUSES.has(payment?.status) && payment?.id != null)
+    .sort((left, right) => Number(right.status === 'approved') - Number(left.status === 'approved'))[0];
   if (!active) return false;
-  await db.collection('pedidos').doc(orderId).update({
-    paymentId: String(active.id),
-    lastPaymentStatus: active.status,
-    updatedAt: new Date().toISOString()
+
+  const orderRef = db.collection('pedidos').doc(orderId);
+  let bound = false;
+  await db.runTransaction(async (transaction) => {
+    bound = false;
+    const snapshot = await transaction.get(orderRef);
+    if (!snapshot.exists) return;
+    const order = snapshot.data() || {};
+    if (order.status !== 'reserved') return;
+    if (order.paymentId && order.lastPaymentStatus === 'approved') return;
+    transaction.update(orderRef, {
+      paymentId: String(active.id),
+      lastPaymentStatus: active.status,
+      updatedAt: new Date().toISOString()
+    });
+    bound = true;
   });
-  return true;
+  return bound;
 }
 
-async function releaseExpiredReservations({ db, admin, now = Date.now(), searchPayments }) {
+function paymentForOrder(payment, orderId) {
+  return {
+    ...payment,
+    id: payment.id,
+    external_reference: payment.external_reference || orderId
+  };
+}
+
+async function releaseExpiredReservations({ db, admin, now = Date.now(), searchPayments, getPayment }) {
   const snapshot = await db.collection('pedidos').where('status', '==', 'reserved').get();
   const released = [];
   for (const doc of snapshot.docs || []) {
     try {
       const order = doc.data() || {};
-      if (!isExpiredReservation(order, now)) continue;
+      if (!isPastReservationWindow(order, now)) continue;
+
+      let payments = [];
       if (typeof searchPayments === 'function') {
-        const payments = await searchPayments(doc.id);
-        if (hasActivePayment(payments)) {
-          await bindActivePayment({ db, orderId: doc.id, payments });
-          continue;
-        }
+        payments = await searchPayments(doc.id);
       }
+
+      const approved = (payments || []).find((payment) => payment?.status === 'approved' && payment?.id != null);
+      if (approved) {
+        const fullPayment = typeof getPayment === 'function'
+          ? await getPayment(String(approved.id))
+          : paymentForOrder(approved, doc.id);
+        await applyPaymentUpdate({ db, admin, payment: paymentForOrder(fullPayment, doc.id) });
+        continue;
+      }
+
+      if (hasActivePayment(payments)) {
+        await bindActivePayment({ db, orderId: doc.id, payments });
+        continue;
+      }
+
       const didRelease = await releaseReservation({
         db,
         admin,
         orderId: doc.id,
         reason: 'reservation_expired',
         requireExpired: true,
+        allowBound: true,
         now
       });
       if (didRelease) released.push(doc.id);
@@ -305,9 +359,6 @@ async function applyPaymentUpdate({ db, admin, payment }) {
       if (order.status === 'paid' || order.status === 'paid_unfulfilled') {
         return { ok: true, ignored: true, reason: 'order_already_captured', orderId, status: order.status };
       }
-      if (order.paymentId && !paymentOwnsOrder(order, payment)) {
-        return { ok: true, ignored: true, reason: 'payment_mismatch', orderId, status: order.status };
-      }
       transaction.update(orderRef, {
         paymentId: String(payment.id),
         lastPaymentStatus: payment.status,
@@ -324,7 +375,8 @@ async function applyPaymentUpdate({ db, admin, payment }) {
     }
 
     if (decision.action === 'capture') {
-      if (order.paymentId && !paymentOwnsOrder(order, payment)) {
+      const settled = order.status === 'paid' || order.status === 'paid_unfulfilled';
+      if (settled && order.paymentId && !paymentOwnsOrder(order, payment)) {
         transaction.set(processedRef, {
           paymentId: String(payment.id),
           orderId,
@@ -432,6 +484,7 @@ module.exports = {
   reservationDeadline,
   paymentOwnsOrder,
   isExpiredReservation,
+  isPastReservationWindow,
   reserveOrder,
   releaseReservation,
   releaseExpiredReservations,

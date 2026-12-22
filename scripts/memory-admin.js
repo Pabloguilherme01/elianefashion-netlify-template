@@ -94,14 +94,20 @@ function createMemoryAdmin(seed = {}, options = {}) {
     async runTransaction(fn) {
       const execute = async () => {
         const writes = [];
+        let wrote = false;
         const transaction = {
           async get(ref) {
+            if (wrote) {
+              throw new Error('Firestore transactions require all reads to be executed before all writes.');
+            }
             return snapshotFor(ref.collection, ref.id);
           },
           set(ref, data, options) {
+            wrote = true;
             writes.push({ type: 'set', ref, data, options });
           },
           update(ref, data) {
+            wrote = true;
             writes.push({ type: 'update', ref, data });
           }
         };

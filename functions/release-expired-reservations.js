@@ -10,7 +10,8 @@ exports.handler = async () => {
       db: admin.firestore(),
       admin,
       now: runtime.now(),
-      searchPayments: runtime.searchPayments
+      searchPayments: runtime.searchPayments,
+      getPayment: runtime.getPayment
     });
     return { statusCode: 200, body: JSON.stringify({ released }) };
   } catch {

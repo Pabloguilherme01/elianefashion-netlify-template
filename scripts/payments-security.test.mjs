@@ -490,6 +490,105 @@ test('expiry sweep continues after one reservation fails', async () => {
   assert.equal(admin.db.read('produtos', 'sku-ok').estoque, 1);
 });
 
+test('multi-item refund restocks every product', async () => {
+  const admin = createMemoryAdmin({
+    produtos: {
+      'sku-1': { nome: 'Vestido', preco: 80, estoque: 0 },
+      'sku-2': { nome: 'Saia', preco: 40, estoque: 1 }
+    },
+    pedidos: {
+      'order-multi': {
+        status: 'paid',
+        paymentId: 'pay-multi',
+        items: [
+          { id: 'sku-1', quantity: 1, unit_price: 80 },
+          { id: 'sku-2', quantity: 2, unit_price: 40 }
+        ],
+        total: 160,
+        currency_id: 'BRL'
+      }
+    }
+  });
+
+  const result = await applyPaymentUpdate({
+    db: admin.firestore(),
+    admin,
+    payment: {
+      id: 'pay-multi',
+      status: 'refunded',
+      live_mode: false,
+      currency_id: 'BRL',
+      transaction_amount: 160,
+      transaction_amount_refunded: 160,
+      external_reference: 'order-multi'
+    }
+  });
+
+  assert.equal(result.status, 'refunded');
+  assert.equal(admin.db.read('produtos', 'sku-1').estoque, 1);
+  assert.equal(admin.db.read('produtos', 'sku-2').estoque, 3);
+});
+
+test('later approved payment can capture a reserved order bound to an earlier attempt', async () => {
+  const admin = createMemoryAdmin({
+    produtos: { 'sku-1': { nome: 'Vestido', preco: 80, estoque: 1 } },
+    pedidos: {
+      'order-retry-pay': {
+        status: 'reserved',
+        paymentId: 'pay-pending',
+        lastPaymentStatus: 'pending',
+        items: [{ id: 'sku-1', quantity: 1, unit_price: 80 }],
+        total: 80,
+        currency_id: 'BRL'
+      }
+    }
+  });
+
+  const result = await applyPaymentUpdate({
+    db: admin.firestore(),
+    admin,
+    payment: {
+      id: 'pay-approved-later',
+      status: 'approved',
+      live_mode: false,
+      currency_id: 'BRL',
+      transaction_amount: 80,
+      external_reference: 'order-retry-pay'
+    }
+  });
+
+  assert.equal(result.status, 'paid');
+  assert.equal(admin.db.read('pedidos', 'order-retry-pay').paymentId, 'pay-approved-later');
+  assert.equal(admin.db.read('produtos', 'sku-1').estoque, 1);
+});
+
+test('bound reserved orders are reconciled when the payment later cancels or approves', async () => {
+  const admin = createMemoryAdmin({
+    produtos: { 'sku-1': { nome: 'Vestido', preco: 80, estoque: 1 } },
+    pedidos: {
+      'order-bound': {
+        status: 'reserved',
+        paymentId: 'pay-bound',
+        lastPaymentStatus: 'pending',
+        items: [{ id: 'sku-1', quantity: 1, unit_price: 80 }],
+        total: 80,
+        reservedUntil: '2020-01-01T00:00:00.000Z'
+      }
+    }
+  });
+
+  const released = await releaseExpiredReservations({
+    db: admin.firestore(),
+    admin,
+    now: Date.parse('2026-12-22T00:00:00.000Z'),
+    searchPayments: async () => [{ id: 'pay-bound', status: 'cancelled', transaction_amount: 80, currency_id: 'BRL', live_mode: false }]
+  });
+
+  assert.deepEqual(released, ['order-bound']);
+  assert.equal(admin.db.read('pedidos', 'order-bound').status, 'cancelled');
+  assert.equal(admin.db.read('produtos', 'sku-1').estoque, 2);
+});
+
 test('a different approved payment cannot claim a paid_unfulfilled order', async () => {
   const admin = createMemoryAdmin({
     produtos: { 'sku-1': { nome: 'Vestido', preco: 80, estoque: 1 } },
